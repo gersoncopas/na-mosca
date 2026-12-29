@@ -94,12 +94,22 @@ button,select,summary{min-height:44px}
 summary{padding:10px 0}
 .word button{width:44px;height:44px;flex:none}
 @media(max-width:360px){table{font-size:.68rem}th,td{padding:4px 0}.box{padding:18px 12px}body{padding-left:8px;padding-right:8px}}
+.actions{margin-bottom:14px}
+#ftimer{position:fixed;right:6px;bottom:calc(74px + env(safe-area-inset-bottom));z-index:9;width:66px;height:66px;display:flex;align-items:center;justify-content:center;font-size:1.25rem;pointer-events:none}
+#ftimer[hidden]{display:none}
+#ftimer.hot{background:linear-gradient(#ff6a5c,#cf1f1f)}
+#count .name{font-size:3rem;font-weight:800;color:#ffb23c;overflow-wrap:anywhere;max-width:100%;animation:pop .35s}
+.won{display:inline-block;background:#35a81c;color:#fff;border-radius:999px;padding:0 8px}
+#fworth{position:fixed;right:6px;bottom:calc(146px + env(safe-area-inset-bottom));z-index:9;background:#fff;color:var(--ink);border:3px solid var(--deep);border-radius:999px;padding:3px 10px;font-weight:800;font-size:.95rem;pointer-events:none}
+#fworth[hidden]{display:none}
 @keyframes pop{from{transform:scale(.6)}to{transform:scale(1)}}
 </style>
 </head>
 <body>
 <div id="count" class="overlay" hidden></div>
 <div id="modal" class="overlay" hidden></div>
+<div id="fworth" hidden></div>
+<div id="ftimer" class="timer" hidden></div>
 <button id="mute" aria-label="Som"></button>
 <main>
 <h1>🎯 Na Mosca!</h1>
@@ -241,6 +251,7 @@ function update(fn){
 }
 // O Firebase apaga objetos e listas vazios: recria aqui.
 function norm(r){
+  for(const id in r.players||{}) if(!r.players[id].name) delete r.players[id];
   for(const k of ["players","custom","cards","solved","locked","passes"]) r[k]=r[k]||{};
   for(const k of ["order","board"]) r[k]=r[k]||[];
   r.cfg=r.cfg||{}; r.cfg.themes=r.cfg.themes||[];
@@ -277,7 +288,7 @@ function startRound(r){
   r.order=base; r.solved={}; r.locked={}; r.passes={}; r.status="playing"; r.log="";
   setTurn(r,base[0]);
 }
-function setTurn(r,pid){ r.turn=pid; r.seq=(r.seq||0)+1; r.endsAt=Math.max(now(),r.startsAt||0)+SECONDS[r.cfg.level]*1000 }
+function setTurn(r,pid){ r.turn=pid; r.seq=(r.seq||0)+1; r.showUntil=(r.startsAt||0)>now()?0:now()+2000; r.endsAt=Math.max(now(),r.startsAt||0,r.showUntil)+SECONDS[r.cfg.level]*1000 }
 function nextTurn(r){
   const a=active(r);
   if(!a.length){ r.status = r.round>=r.cfg.rounds ? "end" : "roundEnd"; return }
@@ -296,11 +307,39 @@ function guess(word){
     nextTurn(r);
   }).then(ok=>{
     if(!ok) return;
-    if(word===answer){ SFX.right(); dialog({icon:"🎉",title:"Na mosca! Você acertou!",text:`Sua palavra era ${answer}.`}) }
+    if(word===answer){ SFX.right(); dialog({icon:"🎉",title:`Na mosca! +${room.solved[me]} pontos`,text:`Sua palavra era ${answer}.`}) }
     else { SFX.wrong(); dialog({icon:"😬",title:`Errou! Sua palavra era ${answer}`,text:"Você volta na próxima rodada. Enquanto isso, ajude respondendo."}) }
   });
 }
 const passTurn = seq => update(r=>{ if(r.status!=="playing"||r.seq!==seq) return false; r.passes[r.turn]=(r.passes[r.turn]||0)+1; nextTurn(r) });
+
+/* ---------- presença ---------- */
+const online = r => Object.values(r.players).filter(p=>!p.off).length;
+let lastOnline=0, offRef=null, stopConn=null;
+function setPresence(){
+  if(!db){ update(r=>{ if(!r.players[me]) return false; delete r.players[me].off }); return }
+  const conn=db.ref(".info/connected"), c=code, id=me;
+  const h=conn.on("value",s=>{
+    if(!s.val()) return;
+    const ref=db.ref(`salas/${c}/players/${id}/off`);
+    ref.onDisconnect().set(true).then(()=>ref.set(null)); offRef=ref;
+  });
+  stopConn=()=>conn.off("value",h);
+}
+function clearPresence(){ if(stopConn) stopConn(); stopConn=null; if(offRef) offRef.onDisconnect().cancel(); offRef=null }
+// no modo teste não há servidor: avisa ao fechar a aba
+addEventListener("pagehide",()=>{ if(!db&&code) update(r=>{ if(!r.players[me]) return false; r.players[me].off=true }) });
+function checkAlone(){
+  const n=online(room), before=lastOnline; lastOnline=n;
+  if(before<2||n!==1) return;
+  if(room.status==="lobby") return notify("Só você está na sala","O outro jogador saiu. Convide alguém para começar.","👤");
+  ask("Só você está na sala","O outro jogador saiu ou perdeu a conexão.","Voltar à sala","👤").then(y=>{ if(y) backToLobby() });
+}
+const backToLobby = () => update(r=>{
+  r.status="lobby"; r.round=0;
+  for(const id in r.players){ if(r.players[id].off) delete r.players[id]; else r.players[id].score=0 }
+  if(!r.players[r.host]) r.host=me;
+});
 
 /* ---------- entrar e sair ---------- */
 function newId(){ return Math.random().toString(36).slice(2,10) }
@@ -342,13 +381,15 @@ function connect(c){
     if(!r) return leaveLocal();
     room=norm(r);
     if(!room.players[me]) return leaveLocal();
-    announce(true); turnChanged(); render();
+    announce(true); turnChanged(); render(); checkAlone();
   });
+  setPresence();
 }
-function leaveLocal(){ if(stop) stop(); stop=null; code=room=null; step="menu"; hideCode=false; try{personal().removeItem("sessao")}catch(e){} render() }
+function leaveLocal(){ clearPresence(); lastOnline=0; if(stop) stop(); stop=null; code=room=null; step="menu"; hideCode=false; try{personal().removeItem("sessao")}catch(e){} render() }
 async function leave(){
   if(!await ask("Sair da sala?","Você deixa a partida.","Sair","🚪")) return;
   if(room.host===me) setOpen(code,null);
+  clearPresence();
   update(r=>{
     const wasTurn=r.turn===me;
     delete r.players[me]; delete r.cards[me];
@@ -425,6 +466,8 @@ function render(){
       <button class="choice sec" data-a="toThemes"><span>🗂️</span><div>Configurar temas<small>Ver e criar listas de palavras</small></div></button>`);
   }
   const r=room, host=r.host===me;
+  const alone = online(r)===1 && (r.status!=="lobby"||Object.keys(r.players).length>1)
+    ? `<div class="warn">👤 Só você está conectado nesta sala.${r.status==="lobby"?"":'<br><br><button class="sec" data-a="lobby">Voltar à sala de espera</button>'}</div>` : "";
   const leaveBtn=`<button class="sec" data-a="leave">Sair da sala</button>`;
   if(r.status==="lobby"){
     const n=Object.keys(r.players).length, dis=host?"":"disabled", need=Math.max(n,2)+3;
@@ -435,7 +478,7 @@ function render(){
     const help={
       mode:{pergunta:"Na sua vez você faz <b>uma</b> pergunta de sim ou não e passa a vez.",tempo:"Na sua vez você faz <b>quantas perguntas quiser</b> até o tempo acabar."},
       level:["Palavras bem conhecidas. 90 segundos por vez.","Palavras que exigem perguntas mais específicas. 60 segundos por vez.","Palavras menos comuns, para quem quer desafio. 40 segundos por vez."]};
-    return paint(testNote()+`<div class="box"><div class="muted">Código da sala</div><div class="code">${hideCode?"••••":code}</div>
+    return paint(testNote()+alone+`<div class="box"><div class="muted">Código da sala</div><div class="code">${hideCode?"••••":code}</div>
         <div class="row"><button class="sec" data-a="hide">${hideCode?"👁️ Mostrar":"🙈 Ocultar"}</button><button class="sec" data-a="share">🔗 Copiar link</button></div>
         ${host?`<br><button class="sec" data-a="priv">${r.priv?"🔒 Sala só por código ou link":"🟢 Sala visível na lista"} (trocar)</button>`:""}</div>
       <div class="box"><h2>Jogadores (${n}/8)</h2><div class="chips">${Object.values(r.players).map(p=>`<button>${esc(p.name)}</button>`).join("")}</div></div>
@@ -459,9 +502,9 @@ function render(){
   }
   if(r.status==="roundEnd"||r.status==="end"){
     const rank=Object.entries(r.players).sort((a,b)=>b[1].score-a[1].score);
-    return paint(`<div class="box"><h2>${r.status==="end"?"🏆 Fim da partida":`Fim da rodada ${r.round} de ${r.cfg.rounds}`}</h2>
+    return paint(alone+`<div class="box"><h2>${r.status==="end"?"🏆 Fim da partida":`Fim da rodada ${r.round} de ${r.cfg.rounds}`}</h2>
       ${r.status==="end"?podium(rank):""}
-      ${rank.map(([id,p],i)=>r.status==="end"&&i<3?"":`<p><b>${place(rank,i)}º ${esc(p.name)}</b> — ${p.score} pts${r.status==="end"?"":` <span class="muted">(carta: ${esc(r.cards[id]||"-")})</span>`}</p>`).join("")}</div>
+      ${rank.map(([id,p],i)=>r.status==="end"&&i<3?"":`<p><b>${place(rank,i)}º ${esc(p.name)}</b> — ${p.score} pts${r.status==="end"?"":` <span class="muted">(carta: ${esc(r.cards[id]||"-")}${id in r.solved?`, +${r.solved[id]} nesta rodada`:""})</span>`}</p>`).join("")}</div>
       <button class="ok" data-a="${r.status==="end"?"again":"next"}">${r.status==="end"?"Jogar de novo":"Próxima rodada"}</button><br><br>${leaveBtn}`);
   }
   const key=code+":"+r.round;
@@ -472,24 +515,23 @@ function render(){
     const ok=p in r.solved, out=r.locked[p];
     const card = p===me && !ok && !out ? "❓" : esc(r.cards[p]);
     return `<div class="pl ${r.turn===p?"turn":""} ${out?"out":""}"><b>${esc(r.players[p].name)}${p===me?" (você)":""}</b>
-      <div class="card">${card}</div><small>${ok?"✅ acertou":out?"🔒 fora da rodada":r.players[p].score+" pts"}</small></div>`}).join("");
+      <div class="card">${card}</div><small>${r.players[p].off?"📴 desconectado<br>":""}${ok?`✅ acertou <b class="won">+${r.solved[p]} pts</b><br>total: ${r.players[p].score}`:out?"🔒 fora da rodada":r.players[p].score+" pts"}</small></div>`}).join("");
   const steps = mine ? [r.cfg.mode==="tempo"?"Faça quantas perguntas de <b>sim ou não</b> quiser.":"Faça <b>uma</b> pergunta de <b>sim ou não</b> em voz alta.",
       "Sabe a resposta? <b>Toque na carta</b> para chutar.",
-      r.cfg.mode==="tempo"?"Terminou? Toque em <b>Encerrar minha vez</b>.":"Não sabe ainda? Toque em <b>passar a vez</b>."]
+      r.cfg.mode==="tempo"?"Terminou? Toque em <b>Encerrar minha vez</b>, acima das cartas.":"Não sabe ainda? Toque em <b>Passar a vez</b>, junto das cartas."]
     : [`Olhe a carta de <b>${esc(who)}</b>.`,"Responda em voz alta só <b>sim</b> ou <b>não</b>.","Não diga a palavra nem dê dicas."];
-  const mineStatus = solved ? `<div class="box good"><b>✅ Você acertou! Sua palavra era ${esc(r.cards[me])}.</b></div>`
+  const mineStatus = solved ? `<div class="box good"><b>✅ Você acertou e ganhou ${r.solved[me]} pontos! Sua palavra era ${esc(r.cards[me])}.</b></div>`
     : locked ? `<div class="box bad"><b>❌ Você errou. Sua palavra era ${esc(r.cards[me])}.</b><br>Você volta na próxima rodada.</div>` : "";
-  paint(testNote()+`<div class="muted">Rodada ${r.round}/${r.cfg.rounds} · ${LEVELS[r.cfg.level]} · Tema: <b>${esc((themeList(r).find(t=>t.id===r.theme)||{}).name||"")}</b></div>
-    <div class="box turnbar ${mine?"me":""}"><div><div class="who">É a vez de ${esc(who)}</div>${mine?`<b>👉 Sua vez de perguntar!</b><br><span>Acertando agora: ${worth(r,me)} pts</span>`:"<b>👂 Sua vez de responder</b>"}</div>
+  paint(testNote()+alone+`<div class="muted">Rodada ${r.round}/${r.cfg.rounds} · ${LEVELS[r.cfg.level]} · Tema: <b>${esc((themeList(r).find(t=>t.id===r.theme)||{}).name||"")}</b></div>
+    <div class="box turnbar ${mine?"me":""}"><div><div class="who">É a vez de ${esc(who)}</div>${mine?"<b>👉 Sua vez de perguntar!</b>":"<b>👂 Sua vez de responder</b>"}<br><span class="worth">🏅 Vale <b>${worth(r,r.turn)} pts</b> se acertar agora</span></div>
       <div class="timer" id="timer"></div></div>
-    <div class="box todo"><h2>O que fazer agora</h2><ol>${steps.map(x=>`<li>${x}</li>`).join("")}</ol>
-      ${mine?`<br><button data-a="pass">${r.cfg.mode==="tempo"?"Encerrar minha vez":"Já perguntei, passar a vez"}</button>`:""}</div>
+    <div class="box todo"><h2>O que fazer agora</h2><ol>${steps.map(x=>`<li>${x}</li>`).join("")}</ol></div>
     ${r.log?`<p class="box">${esc(r.log)}</p>`:""}${mineStatus}
     <div class="players">${players}</div>
     ${can?`<div class="box"><h2>${mine?"Qual carta está na sua testa?":"Cartas desta rodada"}</h2>
       ${mine?`<div class="muted">${crossMode?"Modo riscar ligado: toque para riscar o que descartou (só você vê).":"Toque em uma carta para chutar. Se errar, fica fora até a próxima rodada."}</div>
-      <button class="sec" data-a="mode" data-v="${crossMode?0:1}">${crossMode?"✔️ Terminei de riscar":"✖️ Riscar cartas"}</button><br><br>`:""}
-      <div class="board">${r.board.map((w,i)=>`<button ${mine?'data-a="card"':""} data-v="${esc(w)}" class="play ${crossed[w]?"x":""}"><i>${"♥♠♦♣"[i%4]}</i><span>${esc(w)}</span><i>${"♥♠♦♣"[i%4]}</i></button>`).join("")}</div></div>`:""}
+      <div class="row actions"><button class="sec" data-a="mode" data-v="${crossMode?0:1}">${crossMode?"✔️ Terminei de riscar":"✖️ Riscar cartas"}</button><button data-a="pass">${r.cfg.mode==="tempo"?"Encerrar minha vez":"Passar a vez"}</button></div>`:'<div class="muted">Toque em uma carta para riscar ou desmarcar (só você vê). O chute é só na sua vez.</div>'}
+      <div class="board">${r.board.map((w,i)=>`<button data-a="card" data-v="${esc(w)}" class="play ${crossed[w]?"x":""}"><i>${"♥♠♦♣"[i%4]}</i><span>${esc(w)}</span><i>${"♥♠♦♣"[i%4]}</i></button>`).join("")}</div></div>`:""}
     ${host?`<div class="box"><h2>Controles do anfitrião</h2><div class="row"><button class="sec" data-a="skip">Pular vez</button><button class="sec" data-a="endRound">Encerrar rodada</button></div></div>`:""}${leaveBtn}`);
   tick();
 }
@@ -500,23 +542,32 @@ function tick(){
   announce();
   const phase=room?room.status+room.round:"";
   if(phase!==lastPhase){ if(room&&(room.status==="roundEnd"||room.status==="end")&&lastPhase.startsWith("playing")) SFX.end(); lastPhase=phase }
-  if(!room||room.status!=="playing"){ $("count").hidden=true; return }
+  if(!room||room.status!=="playing"){ $("count").hidden=true; $("ftimer").hidden=$("fworth").hidden=true; return }
   const who=(room.players[room.turn]||{}).name||"", wait=Math.ceil(((room.startsAt||0)-now())/1000), ov=$("count");
   if(wait>0){
     if(closeModal) closeModal(false);
     const key=code+room.round+":"+wait;
     once(key,()=>{ SFX.count(); ov.innerHTML=`<div class="big">Rodada ${room.round}: prepare-se!</div><div class="num">${Math.min(wait,5)}</div>
       <div class="big">${room.turn===me?"Você começa!":esc(who)+" começa!"}</div>` });
-    ov.hidden=false; return;
+    ov.dataset.kind="start"; ov.hidden=false; return;
   }
-  if(!ov.hidden){ ov.hidden=true; SFX.go() }
+  if(now()<(room.showUntil||0)){
+    once("v"+code+room.seq,()=>{ ov.innerHTML=`<div class="emoji">🔄</div><div class="big">Agora é a vez de</div><div class="name">${room.turn===me?"Você!":esc(who)}</div>` });
+    ov.dataset.kind="turn"; ov.hidden=false; $("ftimer").hidden=$("fworth").hidden=true; return;
+  }
+  if(!ov.hidden){ ov.hidden=true; if(ov.dataset.kind==="start") SFX.go() }
   const left=Math.ceil((room.endsAt-now())/1000), el=$("timer");
-  if(el){ el.textContent=Math.max(0,left)+"s"; el.classList.toggle("hot",left<=10) }
+  if(el){ el.textContent=Math.max(0,left)+"s"; el.classList.toggle("hot",left<=10);
+    // cronômetro flutuante: aparece quando o principal sai da tela
+    const f=$("ftimer"), box=el.getBoundingClientRect();
+    f.textContent=el.textContent; f.classList.toggle("hot",left<=10); f.hidden=box.bottom>0&&box.top<innerHeight;
+    const w=$("fworth"); w.textContent=`🏅 ${worth(room,room.turn)} pts`; w.hidden=f.hidden }
   if(left>0) once("t"+room.seq+":"+left,()=>SFX.tick(left));
   // qualquer aparelho pode avançar; o número da vez evita pular duas vezes
   if(left<=0) passTurn(room.seq);
 }
 setInterval(tick,200);
+addEventListener("scroll",tick,{passive:true});
 let seenSeq=0;
 function turnChanged(){
   if(!room||room.status!=="playing"||room.seq===seenSeq) return;
@@ -532,6 +583,7 @@ $("app").addEventListener("click",e=>{
   const a=b.dataset.a, v=b.dataset.v;
   if(a!=="card") SFX.click();
   if(a==="joinOpen") enter(false,v);
+  if(a==="lobby") backToLobby();
   if(a==="priv") update(r=>{ r.priv=!r.priv }).then(()=>announce(true));
   if(a==="toMenu"){
     const n=$("name").value.trim().slice(0,16);
@@ -585,7 +637,7 @@ $("app").addEventListener("click",e=>{
   if(a==="endRound") ask("Encerrar a rodada?","Ninguém mais poderá chutar nesta rodada.","Encerrar","🏁").then(y=>{ if(y) update(r=>{ if(r.status!=="playing") return false; r.status=r.round>=r.cfg.rounds?"end":"roundEnd" }) });
   if(a==="mode"){ crossMode=v==="1"; render() }
   if(a==="card"){
-    if(crossMode){ crossed[v]=!crossed[v]; render() }
+    if(crossMode||room.turn!==me){ crossed[v]=!crossed[v]; render() }
     else { const seq=room.seq; ask(`Chutar "${v}"?`,"Se errar, você só volta na próxima rodada.","Chutar!","🎯").then(y=>{ if(y&&room&&room.seq===seq) guess(v) }) }
   }
 });
