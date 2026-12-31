@@ -4,7 +4,7 @@ Jogo de "carta na testa" para navegador, feito para jogar em família ou entre a
 
 Cada jogador tem uma palavra "na testa" que todos veem, menos ele. Com perguntas de sim ou não, o objetivo é descobrir qual é.
 
-**Versão atual:** 2.1
+**Versão atual:** 2.2
 
 **Jogar:** `https://SEU-USUARIO.github.io/na-mosca/`
 
@@ -25,7 +25,7 @@ Cada jogador tem uma palavra "na testa" que todos veem, menos ele. Com perguntas
 | Nível | Fácil (90 s), Médio (60 s), Difícil (40 s). As palavras também mudam |
 | Rodadas | 1, 3, 5, 7 ou 10 |
 | Temas | Um ou mais, sorteados a cada rodada, ou Aleatório (mistura todos) |
-| Teste | Começa com 1 jogador e não tem limite de tempo |
+| Modo demonstração | Começa com 1 jogador e não tem limite de tempo |
 
 O anfitrião também pode reiniciar o tempo, pular a vez e encerrar a rodada.
 
